@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "defaultlogin"
+version = "1.0.0"
+description = "The one tool of the set that logs in, and only when you say so: it tries the short, documented vendor defaults (tomcat:s3cret, root:calvin, sa with an empty password, Admin:zabbix ...) on the services that ship with them, stops at the first that works, never tries more than a few per service, and refuses to start without --i-have-permission."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "BegdeBekir"}]
+keywords = ["pentest", "security", "network", "default-credentials", "default-password", "tomcat", "idrac", "redfish", "mssql", "mysql", "postgresql"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/BegdeBekir/DefaultLogin"
+Issues = "https://github.com/BegdeBekir/DefaultLogin/issues"
+
+[project.scripts]
+defaultlogin = "defaultlogin.cli:main"
+
+[tool.setuptools]
+packages = ["defaultlogin"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
