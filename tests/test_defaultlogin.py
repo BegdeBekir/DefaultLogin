@@ -298,3 +298,88 @@ def test_redfish_vendor():
     assert cli.creds_for("redfish", a, {"vendor": "supermicro"}) == [("ADMIN", "ADMIN")]
     assert cli.creds_for("redfish", a, {"vendor": "hpe"}) == []
     assert len(cli.creds_for("redfish", a, {"vendor": "unknownco"})) == 3  # capped by --max-attempts
+
+
+# --- final pass: Redis AUTH, FTP accounts, quick sniff of silent ports -----------------------------------------------------
+CRLF = bytes([13, 10])
+
+
+def quiet(h):
+    def run(c):
+        try:
+            h(c)
+        except OSError:
+            pass                                          # the sniff hangs up early
+    return run
+
+
+def redis_server(password="foobared"):
+    def h(c):
+        f = c.makefile("rb")
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            if line.startswith(b"PING"):
+                c.sendall(b"-NOAUTH Authentication required." + CRLF)
+            elif line.startswith(b"*"):
+                n = int(line[1:])
+                parts = []
+                for _ in range(n):
+                    f.readline()
+                    parts.append(f.readline().rstrip(CRLF))
+                if parts[0].upper() == b"AUTH":
+                    ok = parts[-1].decode() == password
+                    c.sendall((b"+OK" if ok else b"-WRONGPASS invalid username-password pair or user is disabled.") + CRLF)
+    return quiet(h)
+
+
+def ftp_server(user="ftp", password="ftp"):
+    def h(c):
+        c.sendall(b"220 (vsFTPd 3.0.3)" + CRLF)
+        f = c.makefile("rb")
+        u = None
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            cmd, _, arg = line.strip().decode().partition(" ")
+            if cmd == "USER":
+                u = arg
+                c.sendall(b"331 Please specify the password." + CRLF)
+            elif cmd == "PASS":
+                c.sendall((b"230 Login successful." if (u, arg) == (user, password) else b"530 Login incorrect.") + CRLF)
+            elif cmd == "QUIT":
+                c.sendall(b"221 Goodbye." + CRLF)
+                return
+            else:
+                c.sendall(b"500 ?" + CRLF)
+    return quiet(h)
+
+
+def test_redis_default_password_sniffed():
+    s, port = tcp(redis_server())
+    try:
+        assert cli.sniff("127.0.0.1", port, 3.0) == "redis"
+        res = cli.audit(core.Target("127.0.0.1", port), args())
+        row = res[0][0]
+        assert row["service"] == "redis" and row["result"] == "valid" and row["account"] == ":foobared"
+        assert any(f.severity == "critical" for f in res[1])
+    finally:
+        s.close()
+
+
+def test_ftp_account():
+    s, port = tcp(ftp_server(user="admin", password="admin"))
+    try:
+        assert cli.sniff("127.0.0.1", port, 3.0) == "ftp"
+        res = cli.audit(core.Target("127.0.0.1", port), args())
+        assert res[1] and res[1][0].severity == "high" and "admin" in res[0][0]["account"]
+    finally:
+        s.close()
+    s, port = tcp(ftp_server(user="x", password="y"))
+    try:
+        res = cli.audit(core.Target("127.0.0.1", port), args())
+        assert res is None or res[1] == []
+    finally:
+        s.close()

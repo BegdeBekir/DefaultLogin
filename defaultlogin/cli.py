@@ -9,6 +9,7 @@ cleanly. A successful login is used only to confirm the credentials: nothing is 
 from __future__ import annotations
 
 import base64
+import ftplib
 import functools
 import hashlib
 import hmac
@@ -27,8 +28,9 @@ from . import __version__
 from . import _core as core
 
 CONNECT_TIMEOUT = [2.0]
+CRLF = bytes([13, 10])
 HTTP_PORTS = [80, 443, 3000, 8080, 8081, 8443, 8161, 9000, 9200, 15672]
-DEFAULT_PORTS = [23, 1433, 3306, 5432] + HTTP_PORTS
+DEFAULT_PORTS = [21, 23, 1433, 3306, 5432, 6379] + HTTP_PORTS
 TLS_PORTS = {443, 8443, 9443, 10443, 4443}
 HTTP_NAMES = {"http", "https", "http-alt", "https-alt", "http-proxy", "www", "ssl/http"}
 
@@ -50,6 +52,8 @@ SERVICES = {
     "postgresql": ("PostgreSQL", "critical", [("postgres", "postgres"), ("postgres", ""), ("postgres", "password")]),
     "mssql": ("SQL Server", "critical", [("sa", ""), ("sa", "sa"), ("sa", "password")]),
     "telnet": ("Telnet", "high", [("admin", "admin"), ("root", "root"), ("cisco", "cisco"), ("admin", "password"), ("admin", "")]),
+    "redis": ("Redis", "critical", [("", "foobared"), ("", "redis"), ("", "password"), ("", "admin"), ("default", "redis")]),
+    "ftp": ("FTP", "high", [("admin", "admin"), ("ftp", "ftp"), ("admin", "password"), ("root", "root"), ("user", "user")]),
 }
 # a BMC vendor's one documented default (Redfish service root names the vendor; HPE iLO ships a per-unit password)
 REDFISH_VENDOR = {"dell": [("root", "calvin")], "supermicro": [("ADMIN", "ADMIN")], "lenovo": [("USERID", "PASSW0RD")],
@@ -67,7 +71,9 @@ WHY = {"tomcat": "the manager deploys WAR files: code execution on the server", 
        "redfish": "full control of the server below the operating system (power, console, virtual media, firmware)",
        "mysql": "the database superuser: every database and often files on the server", "postgresql": "the database superuser: "
        "every database and command execution through COPY ... PROGRAM", "mssql": "the 'sa' sysadmin: every database and "
-       "command execution through xp_cmdshell", "telnet": "an administrative shell on the device, over clear text"}
+       "command execution through xp_cmdshell", "telnet": "an administrative shell on the device, over clear text",
+       "redis": "every key, and on many builds file writes through CONFIG SET dir / dbfilename (code execution as the Redis user)",
+       "ftp": "the account's files, read and (usually) write, over clear text"}
 
 
 class Unverified(Exception):
@@ -610,6 +616,52 @@ def try_telnet(host, port, user, pw, timeout):
         s.close()
 
 
+def try_redis(host, port, user, pw, timeout):
+    """AUTH <password> (or AUTH <user> <password> for an ACL user): +OK valid, -WRONGPASS / -ERR invalid password invalid."""
+    s = connect(host, port, timeout)
+    try:
+        s.sendall(b"PING" + CRLF)
+        first = s.recv(256)
+        if first.startswith(b"+PONG"):
+            raise Unverified("no password set: PING answered without AUTH (DBExposure reports this)")
+        if not first.startswith(b"-"):
+            raise Unverified("not a Redis answer")
+        args = [user, pw] if user else [pw]
+        cmd = b"*%d" % (len(args) + 1) + CRLF + b"$4" + CRLF + b"AUTH" + CRLF
+        for a in args:
+            b = a.encode()
+            cmd += b"$%d" % len(b) + CRLF + b + CRLF
+        s.sendall(cmd)
+        r = s.recv(256)
+        if r.startswith(b"+OK"):
+            return "valid", "AUTH accepted"
+        if b"WRONGPASS" in r or b"invalid" in r.lower():
+            return "invalid", ""
+        raise Unverified(r[:60].decode("latin-1", "replace").strip())
+    finally:
+        s.close()
+
+
+def try_ftp(host, port, user, pw, timeout):
+    f = ftplib.FTP(timeout=timeout)
+    try:
+        f.connect(host, port, timeout=min(timeout, CONNECT_TIMEOUT[0] + timeout))
+        try:
+            f.login(user, pw)
+            return "valid", "230 " + (f.lastresp or "")
+        except ftplib.error_perm as e:
+            if str(e)[:3] in ("530", "430"):
+                return "invalid", ""
+            raise Unverified(str(e)[:60])
+    except (ftplib.Error, EOFError) as e:
+        raise Unverified(str(e)[:60])
+    finally:
+        try:
+            f.close()
+        except OSError:
+            pass
+
+
 def sniff(host, port, timeout) -> str:
     """Which socket service a port with no well-known number speaks ('' = try HTTP)."""
     try:
@@ -626,14 +678,26 @@ def sniff(host, port, timeout) -> str:
             return "telnet"
         if len(data) > 5 and data[3] == 0 and data[4] == 0x0A:
             return "mysql"
+        if re.match(rb"220[ -]", data) and b"SMTP" not in data[:80].upper():
+            return "ftp"
         if data:
             return ""
     except OSError:
         return ""
     finally:
         s.close()
-    if Web(host, port, min(timeout, 3.0)).req("GET", "/") is not None:
-        return ""  # a web server: HTTP detection takes it from here
+    # a silent port: the one-packet probes answer in milliseconds; HTTP (plain, then TLS) is the slow one, so it goes last
+    try:
+        s = connect(host, port, min(timeout, 3.0))
+        s.settimeout(1.0)
+        s.sendall(b"PING" + CRLF)
+        r = s.recv(64)
+        if r.startswith(b"+PONG") or r.startswith(b"-NOAUTH") or b"Authentication required" in r:
+            return "redis"
+    except OSError:
+        pass
+    finally:
+        s.close()
     try:
         s = connect(host, port, min(timeout, 3.0))
         s.sendall(tds_prelogin())
@@ -649,6 +713,7 @@ def sniff(host, port, timeout) -> str:
         s.close()
     try:
         s = connect(host, port, min(timeout, 3.0))
+        s.settimeout(1.0)
         s.sendall(struct.pack(">ii", 8, 80877103))
         if s.recv(1) in (b"S", b"N"):
             return "postgresql"
@@ -656,13 +721,14 @@ def sniff(host, port, timeout) -> str:
         pass
     finally:
         s.close()
-    return ""
+    return ""                                              # HTTP detection takes it from here
 
 
-SOCKET_TRY = {"mysql": try_mysql, "postgresql": try_postgresql, "mssql": try_mssql, "telnet": try_telnet}
-PORT_SERVICE = {3306: "mysql", 5432: "postgresql", 1433: "mssql", 23: "telnet", 2323: "telnet"}
+SOCKET_TRY = {"mysql": try_mysql, "postgresql": try_postgresql, "mssql": try_mssql, "telnet": try_telnet, "redis": try_redis,
+              "ftp": try_ftp}
+PORT_SERVICE = {3306: "mysql", 5432: "postgresql", 1433: "mssql", 23: "telnet", 2323: "telnet", 6379: "redis", 21: "ftp"}
 NAME_SERVICE = {"mysql": "mysql", "mariadb": "mysql", "postgresql": "postgresql", "postgres": "postgresql", "ms-sql-s": "mssql",
-                "mssql": "mssql", "telnet": "telnet"}
+                "mssql": "mssql", "telnet": "telnet", "redis": "redis", "ftp": "ftp"}
 
 
 def creds_for(service, args, extra):
