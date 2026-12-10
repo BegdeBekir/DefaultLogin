@@ -4,6 +4,10 @@
 
 **The one tool of the set that logs in, and only when you say so: it tries the short, documented vendor defaults (tomcat:s3cret, root:calvin, sa with an empty password, Admin:zabbix ...) on the services that ship with them, stops at the first that works, never tries more than a few per service, and refuses to start without --i-have-permission.**
 
+![DefaultLogin — a real run](docs/demo.svg)
+
+<sub>A real run, recorded for this README — where it ran is in the window title and under [Tested against](#tested-against).</sub>
+
 **Opt-in.** Every other tool in this set is read-only; DefaultLogin attempts real logins. It exits with an error
 unless `--i-have-permission` is given, and `--list` prints exactly what it would try.
 
